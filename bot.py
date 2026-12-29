@@ -68,6 +68,15 @@ class Bot(Client):
             print(f"Menu button not set: {e}")
         print('Bot Started Powered By @VJ_Bots')
 
+
 if __name__ == "__main__":
+    from pyrogram import idle
+
+    async def main():
+        bot = Bot()
+        await bot.start()
+        await idle()
+        await bot.stop()
+
     start_health_server()
-    Bot().run()
+    asyncio.run(main())
