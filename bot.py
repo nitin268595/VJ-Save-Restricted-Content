@@ -2,6 +2,7 @@
 import asyncio
 import os
 import threading
+from pyrogram import idle
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:  # faster event loop; must be set before pyrogram is imported
@@ -70,8 +71,6 @@ class Bot(Client):
 
 
 if __name__ == "__main__":
-    from pyrogram import idle
-
     async def main():
         bot = Bot()
         await bot.start()
