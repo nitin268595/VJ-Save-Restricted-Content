@@ -8,7 +8,10 @@ import re
 import shutil
 import time
 from collections import Counter
-from html import escape
+from html import escape, unescape
+from functools import lru_cache
+
+import regex
 
 from pyrogram import Client, filters, raw, types
 from pyrogram.enums import ButtonStyle, ParseMode
@@ -316,15 +319,124 @@ def skip_reason(s, kind, text="", filename="", size=0):
     return None
 
 
+# Caption rules are stored in the same [old, new] format as before.
+_CLEAN_RULES = {"clean:emoji", "clean:spaces", "clean:lines", "clean:all"}
+_MAX_RULES = 30
+_MAX_PATTERN = 500
+_MAX_RESULT = 4096
+_EMOJI = regex.compile(
+    r"(?:[#*0-9]\uFE0F?\u20E3|"
+    r"\p{Regional_Indicator}{1,2}|"
+    r"\p{Extended_Pictographic}(?:[\uFE0E\uFE0F])?\p{Emoji_Modifier}?"
+    r"(?:\u200D\p{Extended_Pictographic}(?:[\uFE0E\uFE0F])?\p{Emoji_Modifier}?)*"
+    r"[\U000E0020-\U000E007E]*\U000E007F?|"
+    r"\p{Emoji_Modifier})"
+)
+_TAGS = re.compile(r'<(?:[^<>"\']|"[^"]*"|\'[^\']*\')+>')
+_INVISIBLE = str.maketrans("", "", "\u200b\ufeff\u2060")
+
+
+@lru_cache(maxsize=256)
+def compile_rule(pattern):
+    return regex.compile(pattern)
+
+
+def parse_replace_rules(text):
+    """Validate the user's entire rule list before saving it."""
+    rules = []
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        old, sep, new = line.partition("=>")
+        old, new = old.strip(), new.strip()
+        command = old.lower()
+        if not old:
+            raise ValueError(f"Line {number}: missing search text.")
+        if len(old) > _MAX_PATTERN + 6 or len(new) > _MAX_PATTERN:
+            raise ValueError(f"Line {number}: rule is too long.")
+        if command.startswith("regex:"):
+            pattern = old[6:]
+            if not sep or not pattern or len(pattern) > _MAX_PATTERN:
+                raise ValueError(f"Line {number}: use regex:pattern => replacement.")
+            try:
+                compile_rule(pattern).sub(new, "", timeout=0.01)
+            except (regex.error, IndexError, TimeoutError, OverflowError, RecursionError) as e:
+                raise ValueError(f"Line {number}: invalid or too complex regex.") from e
+        elif command.startswith(("line:", "after:", "before:")):
+            if not old.split(":", 1)[1].strip() or new:
+                raise ValueError(f"Line {number}: enter a keyword only.")
+        elif command in _CLEAN_RULES:
+            if new:
+                raise ValueError(f"Line {number}: cleaning rules take no replacement.")
+        elif not sep:
+            raise ValueError(f"Line {number}: use old => new or a supported command.")
+        rules.append([old, new])
+        if len(rules) > _MAX_RULES:
+            raise ValueError(f"Maximum {_MAX_RULES} rules allowed.")
+    if not rules:
+        raise ValueError("Enter at least one rule.")
+    return rules
+
+
 def replace_words(s, html):
-    """Replace words in visible text only, leaving HTML tags alone."""
-    if not s["replace"]:
+    """Transform visible text, escaping HTML once after all rules."""
+    rules = s.get("replace") or []
+    if not rules or not html:
         return html
-    parts = re.split(r"(<[^>]+>)", html)
-    for i in range(0, len(parts), 2):
-        for old, new in s["replace"]:
-            parts[i] = parts[i].replace(escape(old, quote=False), escape(new, quote=False))
-    return "".join(parts)
+
+    text = re.sub(r"<br\s*/?>", "\n", html, flags=re.I)
+    text = unescape(_TAGS.sub("", text))
+    original = text
+    text = text.replace("\r\n", "\n").replace("\r", "\n").translate(_INVISIBLE)
+    # Total regex time budget per message; no per-post database or API calls.
+    deadline = time.monotonic() + 0.05
+    for old, new in rules[:_MAX_RULES]:
+        command = old.lower()
+        if command.startswith("line:"):
+            keyword = old[5:].strip().casefold()
+            if keyword:
+                text = "\n".join(line for line in text.split("\n")
+                                 if keyword not in line.casefold())
+        elif command.startswith("after:"):
+            keyword = old[6:].strip()
+            if keyword:
+                position = text.find(keyword)
+                if position != -1:
+                    text = text[:position]
+        elif command.startswith("before:"):
+            keyword = old[7:].strip()
+            if keyword:
+                position = text.find(keyword)
+                if position != -1:
+                    text = text[position:]
+        elif command.startswith("regex:"):
+            pattern = old[6:]
+            if not pattern or len(pattern) > _MAX_PATTERN:
+                raise Skip("invalid replacement regex")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Skip("replacement regex time limit reached")
+            try:
+                text = compile_rule(pattern).sub(new, text, timeout=min(remaining, 0.01))
+            except (regex.error, IndexError, TimeoutError, OverflowError, RecursionError):
+                raise Skip("replacement regex failed or timed out")
+        elif command == "clean:emoji":
+            text = _EMOJI.sub("", text)
+        elif command in ("clean:spaces", "clean:all"):
+            text = "\n".join(re.sub(r"[^\S\n]+", " ", line).strip()
+                             for line in text.split("\n"))
+            if command == "clean:all":
+                text = re.sub(r"\n{3,}", "\n\n", text)
+        elif command == "clean:lines":
+            text = "\n".join(line for line in text.split("\n") if line.strip())
+        elif old:
+            text = text.replace(old, new)
+        if len(text) > _MAX_RESULT:
+            raise Skip("replacement text exceeds 4096 characters")
+
+    text = text.strip()
+    # If no visible text changed, retain the original rich formatting.
+    return html if text == original else escape(text, quote=False)
 
 
 def build_caption(s, original_html, filename="", size="", msg_id=0):
@@ -662,7 +774,10 @@ async def send_plain(job, msg, kind):
     kwargs = dict(common(job), reply_markup=user_keyboard(job.s["buttons"]))
     if kind == "text":
         preview = getattr(msg, "link_preview_options", None) if job.s["preview"] else NO_PREVIEW
-        await call(bot.send_message, chat, replace_words(job.s, msg.text.html),
+        content = replace_words(job.s, msg.text.html)
+        if not content:
+            raise Skip("empty text after replacement")
+        await call(bot.send_message, chat, content,
                    parse_mode=HTML, link_preview_options=preview, **kwargs)
     elif kind == "contact":
         c = msg.contact
@@ -1008,7 +1123,25 @@ ASK = {
     "btn_url": ("step 2 of 4 · button link", "Send the link the button opens.\nExample: <code>https://t.me/yourchannel</code>"),
     "thumb": ("thumbnail", "Send a photo. I will use it on videos and files."),
     "rename": ("rename files", "Send a name pattern.\n<code>{name}</code> old name, <code>{id}</code> post number\nExample: <code>{name} @mychannel</code>"),
-    "replace": ("word replace", "One rule per line:\n<code>old word => new word</code>\nLeave the right side empty to delete a word."),
+    "replace": (
+        "word replace",
+        "<b>Basic rules:</b>\n"
+        "<code>old => new</code> Replace text\n"
+        "<code>old =></code> Delete text\n\n"
+        "<b>Advanced rules:</b>\n"
+        "<code>line:Topic</code> Remove lines containing Topic (case-insensitive)\n"
+        "<code>after:COURSE</code> Remove keyword and everything after it\n"
+        "<code>before:Title</code> Remove everything before keyword\n"
+        "<code>regex:pattern => new</code> Regex replacement\n\n"
+        "<b>Cleaning rules:</b>\n"
+        "<code>clean:emoji</code> Remove common emojis\n"
+        "<code>clean:spaces</code> Trim and collapse spaces\n"
+        "<code>clean:lines</code> Remove empty lines\n"
+        "<code>clean:all</code> Clean spaces and keep at most one blank line\n\n"
+        "One rule per line, maximum 30. Rules run in order. "
+        "Put cleaning rules last, except emoji removal when needed earlier. "
+        "Edited text uses plain formatting."
+    ),
     "include": ("must have words", "Only posts with one of these words are saved.\nSeparate words with commas."),
     "exclude": ("blocked words", "Posts with any of these words are skipped.\nSeparate words with commas."),
     "block_ext": ("blocked file types", "Example: <code>zip, apk, exe</code>"),
@@ -1097,7 +1230,7 @@ async def screen(user_id, page="settings"):
     if page in ("thumb", "rename", "replace"):
         value = {"thumb": "set" if s["thumb"] else "not set",
                  "rename": s["rename"] or "not set",
-                 "replace": "\n".join(f"{a} => {b}" for a, b in s["replace"]) or "not set"}[page]
+                 "replace": ("\n".join(f"{a} => {b}" for a, b in s["replace"])[:1500] or "not set")}[page]
         icon, title = {"thumb": ("🖼", "thumbnail"), "rename": ("✏️", "rename"), "replace": ("🔁", "word replace")}[page]
         return icon, title, row("current", value), "", kb(edit_clear(page, "set"), nav())
 
@@ -1630,12 +1763,12 @@ async def handle(bot, message, user_id, text, state):
         await put(user_id, "rename", text[:100])
         return await done("Name pattern saved.", "rename")
     if step == "replace":
-        rules = [[a.strip(), b.strip()] for a, sep, b in (line.partition("=>") for line in text.splitlines())
-                 if sep and a.strip()]
-        if not rules:
-            return await wrong("Use <code>old => new</code>")
-        await put(user_id, "replace", rules[:30])
-        return await done(f"{len(rules[:30])} rule(s) saved.", "replace")
+        try:
+            rules = parse_replace_rules(text)
+        except ValueError as e:
+            return await wrong(escape(str(e)))
+        await put(user_id, "replace", rules)
+        return await done(f"{len(rules)} rule(s) saved.", "replace")
     if step in ("include", "exclude", "block_ext"):
         words = [w.strip() for w in text.split(",") if w.strip()]
         if step == "block_ext":
